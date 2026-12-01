@@ -143,6 +143,7 @@ class Scheduler:
         exit_mode: str = "ouro",
         mixed_speculative: bool = False,
         prioritize_prefill_continuations: bool = False,
+        token_sparse=None,
     ):
         self.config = config
         self.cache_manager = cache_manager
@@ -157,6 +158,7 @@ class Scheduler:
         else:
             self.eos_token_ids = (eos_token_id,)
         self.exit_mode = exit_mode
+        self.token_sparse = token_sparse
         self.requests: dict[str, Request] = {}
         self.queues: dict[RequestPhase, deque[str]] = {s: deque() for s in RequestPhase}
         # Bound by Engine when preemption is enabled. These callbacks can copy
@@ -694,6 +696,16 @@ class Scheduler:
             if start < left:
                 raise RuntimeError("wavefront recurrent task precedes its depth frontier")
             end = min(chunk_end, right, request.num_preluded_tokens)
+            if self.token_sparse is not None and self.token_sparse.config.enabled:
+                window = self.token_sparse.window
+                window_start = start - start % window
+                selection_end = min(len(request.prompt_token_ids), window_start + window)
+                end = min(end, selection_end)
+                if (
+                    self.token_sparse.sparse(depth)
+                    and request.prefill_depth_ranges[depth - 1][0] < selection_end
+                ):
+                    return None
 
         count = min(token_budget, end - start)
         if count <= 0:
@@ -795,16 +807,25 @@ class Scheduler:
         growth = max(0, cache.num_free_blocks - decode_blocks) if decode_blocks else None
         return available, growth
 
+    def _execution_row_cost(self, item, phase):
+        """Charge executed rows while retaining a separate logical staging limit."""
+        if self.token_sparse is None or phase != RequestPhase.PREFILLING_RECURRENT:
+            return item.token_count
+        return self.token_sparse.execution_rows(
+            len(item.request.prompt_token_ids), item.depth, item.token_start, item.token_count
+        )
+
     def take_phases(self, phases, *, eligible=None, reserve_for_later=0):
         """Select compatible requests across queues under one budget/reservation set."""
         eligible = eligible if eligible is not None else self.execution_ready
         token_budget = self.config.max_num_batched_tokens
+        logical_budget = self.config.max_num_batched_tokens
         scheduled_requests = []
         selected: set[str] = set()
         for index, phase in enumerate(phases):
             queue = self.queues[phase]
             reserved = reserve_for_later if index == 0 else 0
-            available = token_budget - reserved
+            available = min(token_budget - reserved, logical_budget)
             if self.wavefront_chunked_prefill and phase in (
                 RequestPhase.PREFILLING_PRELUDE,
                 RequestPhase.PREFILLING_RECURRENT,
@@ -814,6 +835,7 @@ class Scheduler:
                     if self.config.adaptive_wavefront_prefill and available
                     else (available, None)
                 )
+                before_rows = len(scheduled_requests)
                 remaining = self._take_wavefront_phase(
                     phase,
                     queue,
@@ -822,8 +844,15 @@ class Scheduler:
                     selected,
                     eligible,
                     growth_blocks=growth,
+                    logical_budget=logical_budget,
                 )
                 token_budget -= budget - remaining
+                if self.token_sparse is None:
+                    logical_budget -= budget - remaining
+                else:
+                    logical_budget -= sum(
+                        item.token_count for item in scheduled_requests[before_rows:]
+                    )
                 continue
             remaining = len(queue)
             while queue and available and len(selected) < self.config.max_num_seqs and remaining:
@@ -866,6 +895,7 @@ class Scheduler:
                 scheduled_requests.append(replace(scheduled_request, phase=phase))
                 token_budget -= scheduled_request.token_count
                 available -= scheduled_request.token_count
+                logical_budget -= scheduled_request.token_count
         if not scheduled_requests:
             return None
         # Fairness follows the requests actually selected, including a mixed attempt
@@ -970,10 +1000,20 @@ class Scheduler:
         )
 
     def _take_wavefront_phase(
-        self, phase, queue, token_budget, scheduled_requests, selected, eligible, *, growth_blocks
+        self,
+        phase,
+        queue,
+        token_budget,
+        scheduled_requests,
+        selected,
+        eligible,
+        *,
+        growth_blocks,
+        logical_budget=None,
     ):
         """Round-robin each request's chunks/depths into the shared token budget."""
         remaining = len(queue)
+        logical_budget = token_budget if logical_budget is None else logical_budget
         candidates = []
         owner_limit = self.config.max_num_seqs - len(selected)
         while queue and remaining and len(candidates) < owner_limit and token_budget:
@@ -1002,7 +1042,7 @@ class Scheduler:
 
         def accept_task(request: Request, scheduled_request: ScheduledRequest) -> bool:
             """Reserve capacity and commit one wavefront task to this batch."""
-            nonlocal token_budget, growth_blocks
+            nonlocal token_budget, growth_blocks, logical_budget
             request_id = request.request_id
             frontier = scheduled_request.token_start + scheduled_request.token_count
             extra = (
@@ -1021,7 +1061,8 @@ class Scheduler:
                 growth_blocks -= extra
             selected.add(request_id)
             added.add(request_id)
-            token_budget -= scheduled_request.token_count
+            token_budget -= self._execution_row_cost(scheduled_request, phase)
+            logical_budget -= scheduled_request.token_count
             return True
 
         tasks = []
@@ -1033,7 +1074,7 @@ class Scheduler:
         for depth in range(total_depths):
             for owner_index, request in enumerate(candidates):
                 request_id = request.request_id
-                if token_budget <= 0:
+                if token_budget <= 0 or logical_budget <= 0:
                     break
                 if request_id in blocked or request.phase != phase:
                     continue
@@ -1045,7 +1086,7 @@ class Scheduler:
                     end = min(end, request.num_preluded_tokens)
                 if start >= end:
                     continue
-                available = token_budget
+                available = logical_budget if self.token_sparse is not None else token_budget
                 if growth_blocks is not None:
                     cache = self.cache_manager
                     blocks = cache.allocated_blocks(request_id) + growth_blocks
@@ -1058,6 +1099,16 @@ class Scheduler:
                     depth=(None if phase == RequestPhase.PREFILLING_PRELUDE else depth),
                     start=start,
                 )
+                if scheduled_request is not None and (
+                    self._execution_row_cost(scheduled_request, phase) > token_budget
+                ):
+                    scheduled_request = self._make_wavefront_task(
+                        request,
+                        phase,
+                        min(logical_budget, token_budget),
+                        depth=(None if phase == RequestPhase.PREFILLING_PRELUDE else depth),
+                        start=start,
+                    )
                 if scheduled_request is None or not accept_task(request, scheduled_request):
                     continue
                 if phase == RequestPhase.PREFILLING_PRELUDE:

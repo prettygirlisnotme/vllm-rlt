@@ -18,10 +18,11 @@ from vllm_rlt.worker.buffers import (
     stage_metadata,
 )
 from vllm_rlt.worker.cuda_graph import CodaGraphs, PreludeGraphs, RecurrentGraphs
-from vllm_rlt.worker.executor import ForwardBatch, ModelRuntime
+from vllm_rlt.worker.executor import ForwardBatch, ForwardResult, ModelRuntime
 from vllm_rlt.worker.output import ModelRunnerOutput
 from vllm_rlt.worker.packed_graph import PackedGraphs
 from vllm_rlt.worker.sampler import RngRegistry, Sampler
+from vllm_rlt.worker.sparse_prefill import SparsePrefillState
 from vllm_rlt.worker.submission_queue import MAX_CONCURRENT_SUBMISSIONS, SubmissionQueue
 from vllm_rlt.worker.tensors import StagedInputTensor, TensorTransfer, UvaBuffer, pinned_tensor
 
@@ -84,6 +85,8 @@ class PreparedForward:
     outputs: tuple[tuple[int, Request], ...] | None = None
     hidden_rows: torch.Tensor | None = None
     requests: tuple[Request, ...] = ()
+    logical_hidden: torch.Tensor | None = None
+    scatter_index: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -103,6 +106,7 @@ class PreparedExecution:
     packed_metadata: PackedMetadataBuffer | None = None
     sampling_params: tuple = ()
     sampling_generators: tuple = ()
+    active_rows: object = None
 
 
 @dataclass
@@ -161,9 +165,11 @@ class ModelRunner:
         execution_config=None,
         scheduler_config=None,
         staged_prefill=None,
+        selection_windows=None,
         rng: RngRegistry | None = None,
     ):
         self.model = model.eval()
+        self.sparse_prefill = SparsePrefillState(selection_windows) if selection_windows else None
         self.cache_manager = cache_manager
         self.metadata = cache_manager.metadata_builder
         parameter = next(model.parameters())
@@ -833,8 +839,12 @@ class ModelRunner:
             forwards.append(PreparedForward(coda, outputs=(), hidden_rows=coda_rows))
         return tuple(forwards)
 
-    def _stage_metadata(self, ids, depth_sets, positions, *, packed=False, padded_rows=None):
-        layouts = self.metadata.build(ids, depth_sets, positions, packed=packed)
+    def _stage_metadata(
+        self, ids, depth_sets, positions, *, packed=False, padded_rows=None, row_indices=None
+    ):
+        layouts = self.metadata.build(
+            ids, depth_sets, positions, packed=packed, row_indices=row_indices
+        )
         return stage_metadata(layouts, self._append_input, padded_rows=padded_rows)
 
     def _append_input(self, values, dtype):
@@ -899,17 +909,43 @@ class ModelRunner:
             forwards.append(replace(call, forward=forward))
         return tuple(forwards)
 
-    def prepare_on_cpu(self, batch: ExecutionBatch):
+    def prepare_on_cpu(self, batch: ExecutionBatch, *, active_rows=None):
         """Snapshot inputs and plan all host-known metadata before GPU preparation."""
+        if (
+            active_rows is None
+            and self.sparse_prefill is not None
+            and batch.operation == Operation.RECURRENT
+            and batch.has_chunks
+        ):
+            active_rows = self.sparse_prefill.selections.view(batch)
+        if active_rows is not None:
+            if batch.operation != Operation.RECURRENT or batch.loop_count != 1:
+                raise ValueError("active rows require one RECURRENT loop")
+            if active_rows.num_logical_rows != batch.num_rows:
+                raise ValueError("active rows must cover the batch's logical rows")
+            if batch.emit_gate:
+                executed = set(active_rows.gather)
+                end = 0
+                for span in batch.spans:
+                    end += span.token_count
+                    if span.emit_gate and end - 1 not in executed:
+                        raise ValueError("inactive recurrent gate target is not supported")
         for buffer in self.input_buffers.values():
             buffer.reset()
         prepared = self._prepare_cpu_inputs(batch)
+        if active_rows is not None:
+            prepared = replace(prepared, active_rows=active_rows)
         if batch.operation == Operation.PRELUDE and batch.loop_count:
             return prepared
         metadata, boundary_metadata = (), None
         followups = ()
         boundary_kv = getattr(self.model, "requires_boundary_kv", False)
-        packed = batch.has_chunks and self.cache_manager.attention_capabilities.packed_prefill
+        sparse = active_rows is not None and not active_rows.dense
+        packed = (
+            batch.has_chunks
+            and self.cache_manager.attention_capabilities.packed_prefill
+            and not sparse
+        )
         if batch.operation == Operation.RECURRENT:
             start = 1 if prepared.kv is not None else 0
             if not packed and (start < batch.loop_count or (boundary_kv and batch.has_chunks)):
@@ -921,7 +957,10 @@ class ModelRunner:
                     metadata = stage_metadata(layouts, self._append_input)
                 else:
                     metadata = self._stage_metadata(
-                        ids, [[depth + offset for depth in depths] for offset in offsets], positions
+                        ids,
+                        [[depth + offset for depth in depths] for offset in offsets],
+                        positions,
+                        row_indices=active_rows.gather if sparse else None,
                     )
             if packed:
                 coda, rows = self._prepare_packed_prefill_coda(batch.spans, loops=batch.loop_count)
@@ -1148,6 +1187,10 @@ class ModelRunner:
         supports_packed_graphs = getattr(self.model, "supports_packed_recurrent_graphs", False)
         graph_eligible = supports_packed_graphs or not (boundary_kv and batch.has_chunks)
         graphs = self.graphs if batch.emit_gate and graph_eligible else None
+        active_rows = prepared.active_rows
+        sparse = active_rows is not None and not active_rows.dense
+        if sparse:
+            graphs = None
         kv = prepared.kv
         if kv is not None:
             metadata = (kv,) + metadata
@@ -1162,6 +1205,24 @@ class ModelRunner:
                 and metadata[0].cu_seqlens_q is not None
             ):
                 graphs = None
+        logical_hidden = scatter_index = None
+        if sparse:
+            logical_hidden = hidden[: batch.num_rows]
+            scatter_index = active_rows.index(hidden.device)
+            hidden = logical_hidden.index_select(0, scatter_index)
+            if kv is not None:
+                metadata = tuple(
+                    self.metadata.take_rows(item, active_rows.gather, scatter_index)
+                    for item in metadata
+                )
+            if self.sparse_prefill is not None:
+                ids, depths, positions = batch.addresses()
+                inactive = active_rows.inactive
+                self.cache_manager.inherit_rows(
+                    [ids[row] for row in inactive],
+                    [depths[row] for row in inactive],
+                    [positions[row] for row in inactive],
+                )
         forward = ForwardBatch(
             Operation.RECURRENT,
             hidden=hidden[: batch.num_rows]
@@ -1174,7 +1235,14 @@ class ModelRunner:
         return replace(
             prepared,
             kv=metadata[0],
-            forwards=(PreparedForward(self.runtime.prepare(forward)), *followups),
+            forwards=(
+                PreparedForward(
+                    self.runtime.prepare(forward),
+                    logical_hidden=logical_hidden,
+                    scatter_index=scatter_index,
+                ),
+                *followups,
+            ),
         )
 
     def _load_hidden(self, batch, prepared, workspace, size):
@@ -1240,9 +1308,21 @@ class ModelRunner:
             forward = entry.forward
             if entry.hidden_rows is not None:
                 forward = replace(forward, hidden=hidden[entry.hidden_rows])
-            result = self.runtime.forward(forward)
-            hidden = result.hidden
+            scatter_index = entry.scatter_index
+            if scatter_index is not None and scatter_index.numel() == 0:
+                result = ForwardResult()
+            else:
+                result = self.runtime.forward(forward)
+            if scatter_index is not None:
+                hidden = entry.logical_hidden.clone()
+                if result.hidden is not None and scatter_index.numel():
+                    hidden.index_copy_(0, scatter_index, result.hidden)
+            else:
+                hidden = result.hidden
             if forward.operation in (Operation.PRELUDE, Operation.RECURRENT):
+                if prepared.active_rows is not None and self.sparse_prefill is not None:
+                    before = entry.logical_hidden if scatter_index is not None else forward.hidden
+                    self.sparse_prefill.observe(batch, before, hidden)
                 if entry.outputs is None:
                     self._store_hidden(batch, hidden, prepared)
                 else:
@@ -1250,6 +1330,10 @@ class ModelRunner:
                         self._save(request, hidden[row])
                 if forward.operation == Operation.RECURRENT and batch.emit_gate:
                     logits = result.gate_logits
+                    if scatter_index is not None and logits is not None:
+                        logical_logits = logits.new_zeros(entry.logical_hidden.shape[0])
+                        logical_logits.index_copy_(0, scatter_index, logits)
+                        logits = logical_logits
                     if self.lookahead_head is not None:
                         logits = self.lookahead_head(hidden).squeeze(-1)
                     if logits is not None:
@@ -1548,6 +1632,8 @@ class ModelRunner:
                 self.events[request.request_id] = event
 
     def _free_runner_slot(self, request_id):
+        if self.sparse_prefill is not None:
+            self.sparse_prefill.release(request_id)
         # The latest submission or KV-finalization event follows earlier work
         # through stream dependencies. Wait before recycling this request's slot.
         event = self.events.pop(request_id, None)

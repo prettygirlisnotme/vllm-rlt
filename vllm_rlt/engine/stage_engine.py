@@ -10,6 +10,7 @@ from vllm_rlt.config import (
     ExecutionConfig,
     ExitConfig,
     SchedulerConfig,
+    TokenSparsePrefillConfig,
     resolve_cuda_graph_rows,
 )
 from vllm_rlt.core.kv_cache_manager import KVCacheManager
@@ -21,9 +22,11 @@ from vllm_rlt.engine.packed_prefill import packed_prefill_eligible
 from vllm_rlt.engine.preemption import PreemptionManager
 from vllm_rlt.engine.stage_config import StageConfig
 from vllm_rlt.kernels.paged_attention import PackedWindowShape
+from vllm_rlt.models.ouro import OuroForCausalLM
 from vllm_rlt.profiling import Profiler
 from vllm_rlt.request import FinishReason, Request, RequestOutput, RequestPhase
 from vllm_rlt.sampling_params import DEFAULT_MIN_LOOPS, SamplingParams
+from vllm_rlt.worker.active_rows import SelectionWindows
 from vllm_rlt.worker.executor import Executor
 from vllm_rlt.worker.model_runner import ModelRunner
 from vllm_rlt.worker.output import ExitSignal, ModelRunnerOutput
@@ -55,6 +58,7 @@ class StageEngine:
         exit_config=None,
         execution_config=None,
         speculative_config=None,
+        token_sparse_prefill_config: TokenSparsePrefillConfig | None = None,
         stage_config=None,
         connector: StageConnector | None = None,
     ):
@@ -76,6 +80,41 @@ class StageEngine:
         self.execution_config = resolve_cuda_graph_rows(
             execution_config or ExecutionConfig(), scheduler_config, speculative_config
         )
+        windows = None
+        if token_sparse_prefill_config is not None and token_sparse_prefill_config.enabled:
+            if not isinstance(model, OuroForCausalLM) or self.stage_config.role != "prefill_decode":
+                raise ValueError("token-sparse prefill requires a single Ouro worker")
+            if parameter.device.type not in ("cpu", "cuda") or attention_backend not in (
+                "torch",
+                "triton",
+                "auto",
+            ):
+                raise ValueError("token-sparse prefill requires Torch or Triton on CPU/CUDA")
+            if cache_config.layout != "last_exited" or cache_config.kv_cache_dtype != "auto":
+                raise ValueError("token-sparse prefill requires unquantized last_exited KV")
+            if self.execution_config.async_scheduling or self.execution_config.cuda_graphs:
+                raise ValueError("token-sparse prefill requires synchronous eager execution")
+            if scheduler_config.adaptive_wavefront_prefill:
+                raise ValueError("token-sparse prefill requires a fixed prefill chunk size")
+            if (
+                cache_config.enable_prefix_caching
+                or scheduler_config.enable_preemption
+                or speculative_config is not None
+                or connector is not None
+            ):
+                raise ValueError(
+                    "token-sparse prefill cannot yet share, suspend or transfer prompt state "
+                    "or run alongside speculation"
+                )
+            if not scheduler_config.wavefront_chunked_prefill:
+                if scheduler_config.mode != "mixed":
+                    raise ValueError("token-sparse prefill requires WCPB or mixed scheduling")
+                scheduler_config = replace(scheduler_config, wavefront_chunked_prefill=True)
+            windows = SelectionWindows(
+                token_sparse_prefill_config,
+                prefill_chunk_size=scheduler_config.prefill_chunk_size,
+                total_depths=config.total_ut_steps,
+            )
         if self.execution_config.cuda_graph_warmup and not getattr(model, "interleaved_kv", False):
             raise ValueError("CUDA Graph warmup requires native Inkling kernels")
         if auxiliary_width:
@@ -301,6 +340,8 @@ class StageEngine:
             packed_window_shape=packed_window_shape,
             allow_fp8_calibration=True,
         )
+        if windows is not None and attention.info["selected_backend"] not in ("torch", "triton"):
+            raise ValueError("token-sparse prefill requires the Torch or Triton attention backend")
         fp8_scale = None
         if cache_config.kv_cache_dtype == "fp8_e4m3" and not attention.capabilities.fp8_kv:
             fp8_scale = calibrate_fp8_scale(model, cache_config, attention)
@@ -354,6 +395,7 @@ class StageEngine:
             total_ut_steps=config.total_ut_steps,
             eos_token_id=config.eos_token_id,
             exit_mode=self.exit_config.mode,
+            token_sparse=windows,
             mixed_speculative=mixed_speculative,
             prioritize_prefill_continuations=(
                 getattr(model, "interleaved_kv", False)
@@ -379,6 +421,7 @@ class StageEngine:
             execution_config=self.execution_config,
             scheduler_config=scheduler_config,
             staged_prefill=self.scheduler.staged_prefill,
+            **({"selection_windows": windows} if windows is not None else {}),
             rng=self.rng,
         )
         if device_boundary_pipeline and self.async_speculative:

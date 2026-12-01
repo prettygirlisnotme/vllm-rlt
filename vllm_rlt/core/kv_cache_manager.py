@@ -1099,6 +1099,26 @@ class KVCacheManager:
         )
 
     @torch.no_grad()
+    def inherit_rows(self, request_ids, depths, positions):
+        """Inherit inactive Ouro rows from the preceding loop, at the same token position."""
+        rows = self._validate_rows(request_ids, depths, positions)
+        previous = [(alloc, depth - 1, pos) for alloc, depth, pos in rows]
+        if any(
+            depth < 0 or not self._token_written(alloc, pos, depth)
+            for alloc, depth, pos in previous
+        ):
+            raise RuntimeError("cannot inherit unwritten KV from the preceding loop")
+        addresses = self.metadata_builder
+        src, offsets = addresses._write_addresses(previous, for_write=False)
+        dst, _ = addresses._write_addresses(rows, offsets=offsets)
+        src, dst, offsets = torch.tensor((src, dst, offsets), dtype=torch.long, device=self.device)
+        for cache in (self.key_cache, self.value_cache):
+            cache[dst, :, offsets] = cache[src, :, offsets]
+        for alloc, depth, pos in rows:
+            for written in alloc.written[self._plane(depth)]:
+                written.add(pos)
+
+    @torch.no_grad()
     def finalize_token(self, request_id: str, position: int, exit_depth: int) -> None:
         """Propagate the final executed depth's K/V into every unexecuted depth."""
         allocation = self._require_exit_written(request_id, position, exit_depth)

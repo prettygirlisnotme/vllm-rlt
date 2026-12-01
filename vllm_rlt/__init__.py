@@ -6,6 +6,7 @@ from vllm_rlt.config import (
     ExitConfig,
     SchedulerConfig,
     SpeculativeConfig,
+    TokenSparsePrefillConfig,
 )
 from vllm_rlt.entrypoints.llm import LLM
 from vllm_rlt.profiling import ProfileConfig
@@ -20,6 +21,7 @@ __all__ = [
     "ExitConfig",
     "SchedulerConfig",
     "SpeculativeConfig",
+    "TokenSparsePrefillConfig",
     "SamplingParams",
     "RequestOutput",
 ]
